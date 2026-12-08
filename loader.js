@@ -251,14 +251,17 @@
     }
   }
 
-  async function sync() {
-    if (S.sync === "syncing" || !S.key) return;
-    S.lastSync = Date.now();
-    setSync("syncing");
-    const slow = setTimeout(() => { if (S.sync === "syncing") setSync("slow"); }, SYNC_SLOW_MS);
-    try { await relay("POST", "/__sync", null); setSync("ok"); }
-    catch (e) { setSync(e.kind === "offline" ? "offline" : "slow"); }
-    finally { clearTimeout(slow); }
+  let syncing = null;
+  function sync() {   // ask the Mac for fresh numbers (quotes); resolves when it answered or gave up
+    if (!S.key) return Promise.resolve();
+    return syncing ||= (async () => {
+      S.lastSync = Date.now();
+      setSync("syncing");
+      const slow = setTimeout(() => { if (S.sync === "syncing") setSync("slow"); }, SYNC_SLOW_MS);
+      try { await relay("POST", "/__sync", null); setSync("ok"); }
+      catch (e) { setSync(e.kind === "offline" ? "offline" : "slow"); }
+      finally { clearTimeout(slow); syncing = null; }
+    })();
   }
 
   /* ---------------------------------------------------------- files from the Mac */
@@ -313,13 +316,16 @@
     if (value === "ok") { clearTimeout(pillTimer); pillTimer = setTimeout(() => { if (S.sync === "ok") { S.sync = "idle"; render(); } }, 1800); }
   }
   function render() {
+    // An app that shows progress and sync state itself (window.PM_APP.showsStatus) only gets the warnings here.
+    const quiet = window.PM_APP?.showsStatus === true;
     let text = "", warn = false, tap = null;
-    if (S.busy) text = S.busyText;
-    else if (S.sync === "syncing") text = "正在同步…";
+    if (S.busy && !quiet) text = S.busyText;
+    else if (S.sync === "syncing") text = quiet ? "" : "正在同步…";
     else if (S.sync === "slow") { text = `Mac 没有回应 · 显示 ${snapTime()} 的数据`; warn = true; tap = sync; }
     else if (S.sync === "offline") { text = `没有网络 · 显示 ${snapTime()} 的数据`; warn = true; tap = sync; }
     else if (S.newApp) { text = "界面有更新 · 点这里重新载入"; tap = () => location.reload(); }
-    else if (S.sync === "ok") text = `已同步 · ${snapTime()}`;
+    else if (S.sync === "ok" && !quiet) text = `已同步 · ${snapTime()}`;
+    window.dispatchEvent(new Event("pm-status"));
     pillEl.textContent = text;
     pillEl.classList.toggle("pm-show", !!text && S.started);
     pillEl.classList.toggle("pm-warn", warn);
@@ -458,14 +464,20 @@
     if (err.kind === "token") localStorage.removeItem(LS_TOKEN);
     location.reload();
   }
-  async function lock() {
-    if (!confirm("锁定后，这台设备下次打开要重新输入密码。")) return;
+  async function lock(confirmed = false) {
+    if (!confirmed && !confirm("锁定后，这台设备下次打开要重新输入密码。")) return;
     await idb.del(DB_KEY).catch(() => {});
     location.reload();
   }
 
   /* ---------------------------------------------------------- run the app */
-  const PM = { api, address: () => location.origin + location.pathname, download: path => fetchFile(path).then(showFile), lock };
+  const PM = {
+    api, lock, sync,
+    address: () => location.origin + location.pathname,
+    download: path => fetchFile(path).then(showFile),
+    file: fetchFile,
+    status: () => ({ sync: S.sync, busy: S.busy, at: S.snap?.built_at || null }),
+  };
   function launch() {
     if (S.started) return;
     S.started = true;
