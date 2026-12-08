@@ -135,7 +135,40 @@
     S.ref = sha; S.etag = etag;
     await absorb(Object.keys(fetched));
     saveCache();
+    if (S.started && Object.keys(fetched).length) window.dispatchEvent(new CustomEvent("pm-files", { detail: Object.keys(fetched) }));
     return true;
+  }
+  // Other encrypted files on the state branch, for the app (chat.bin, ct-<id>.bin): opened on request.
+  const opened = new Map();
+  async function read(name) {
+    if (!/^[a-z0-9-]{1,48}$/.test(name) || !S.key) return null;
+    const file = S.files[name + ".bin"];
+    if (!file) return null;
+    const hit = opened.get(name);
+    if (hit?.sha === file.sha) return hit.value;
+    const value = await unseal(name, file.data);
+    opened.set(name, { sha: file.sha, value });
+    return value;
+  }
+  // While the app waits for something slow (Claude's answer), look at GitHub every `ms` (0 = stop).
+  let watchMs = 0, watchTimer = null;
+  function watch(ms) {
+    watchMs = Math.max(0, Number(ms) || 0);
+    clearTimeout(watchTimer);
+    if (watchMs) watchTimer = setTimeout(watchTick, Math.min(watchMs, 600));
+  }
+  async function watchTick() {
+    if (!watchMs) return;
+    if (document.visibilityState === "visible" && S.key && !S.pumping) {
+      try {
+        if (await pull()) afterPull();
+        if (S.sync === "offline") setSync("ok");
+      } catch (e) {
+        if (e.kind === "token" || e.kind === "rekey") { watchMs = 0; relock(e); return; }
+        if (e.kind === "offline") setSync("offline");
+      }
+    }
+    if (watchMs) watchTimer = setTimeout(watchTick, watchMs);
   }
   async function absorb(names) {
     if (names.includes("crypto.json") && S.files["crypto.json"]) S.crypto = JSON.parse(td.decode(S.files["crypto.json"].data));
@@ -477,6 +510,7 @@
     download: path => fetchFile(path).then(showFile),
     file: fetchFile,
     status: () => ({ sync: S.sync, busy: S.busy, at: S.snap?.built_at || null }),
+    read, watch,
   };
   function launch() {
     if (S.started) return;
